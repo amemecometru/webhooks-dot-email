@@ -110,9 +110,6 @@ const env = {
   SANDBOX_SIGNING_SECRET: 'test-sandbox-secret',
   REPLY_WINDOW_DAYS: '30',
   REPLY_PER_INBOX_PER_HOUR: '60',
-  PAID_INBOXES_MAX: '100',
-  FREE_INBOXES_MAX: '3',
-  FREE_INBOUND_PER_DAY: '100',
   STRIPE_WEBHOOK_SECRET: STRIPE_SECRET,
   STRIPE_SECRET: 'sk_test_fixture',
   STRIPE_METER_EMAIL_SEND: 'mtr_test_email',
@@ -827,7 +824,9 @@ await test('a Stripe outage leaves charges pending (money is never lost)', async
     }
     return saved(input, init);
   };
-  await runCron(WEEKLY_BILLING_CRON);
+  // Run the cron one second after the pending charge so created_at < scheduledTime
+  // holds; same-millisecond timestamps pushed the charge outside the window.
+  await runCron(WEEKLY_BILLING_CRON, new Date(Date.now() + 1000));
   globalThis.fetch = saved;
 
   const pendingAfter = Number(
