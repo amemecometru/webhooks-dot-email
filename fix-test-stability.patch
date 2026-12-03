@@ -1,0 +1,44 @@
+From 01c5813dd599fa3b0445e2871a0f78fc06bc07e7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 21 Oct 2026 18:05:14 -0400
+Subject: [PATCH] fix(test): stabilise Stripe outage billing test and drop
+ duplicate env keys
+
+The cron ran at the same millisecond as the pending charge, so created_at
+fell outside [start, end) and nothing was sent to Stripe. Run the cron one
+second later. Assertion unchanged.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016vftzuSyfs1rMN9uiDD1Gp
+---
+ test/run-tests.mjs | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/test/run-tests.mjs b/test/run-tests.mjs
+index 3629fc3..8fec9fa 100644
+--- a/test/run-tests.mjs
++++ b/test/run-tests.mjs
+@@ -110,9 +110,6 @@ const env = {
+   SANDBOX_SIGNING_SECRET: 'test-sandbox-secret',
+   REPLY_WINDOW_DAYS: '30',
+   REPLY_PER_INBOX_PER_HOUR: '60',
+-  PAID_INBOXES_MAX: '100',
+-  FREE_INBOXES_MAX: '3',
+-  FREE_INBOUND_PER_DAY: '100',
+   STRIPE_WEBHOOK_SECRET: STRIPE_SECRET,
+   STRIPE_SECRET: 'sk_test_fixture',
+   STRIPE_METER_EMAIL_SEND: 'mtr_test_email',
+@@ -827,7 +824,9 @@ await test('a Stripe outage leaves charges pending (money is never lost)', async
+     }
+     return saved(input, init);
+   };
+-  await runCron(WEEKLY_BILLING_CRON);
++  // Run the cron one second after the pending charge so created_at < scheduledTime
++  // holds; same-millisecond timestamps pushed the charge outside the window.
++  await runCron(WEEKLY_BILLING_CRON, new Date(Date.now() + 1000));
+   globalThis.fetch = saved;
+ 
+   const pendingAfter = Number(
+-- 
+2.43.0
+

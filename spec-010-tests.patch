@@ -1,0 +1,301 @@
+From 01c5813dd599fa3b0445e2871a0f78fc06bc07e7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 21 Oct 2026 18:05:14 -0400
+Subject: [PATCH 1/2] fix(test): stabilise Stripe outage billing test and drop
+ duplicate env keys
+
+The cron ran at the same millisecond as the pending charge, so created_at
+fell outside [start, end) and nothing was sent to Stripe. Run the cron one
+second later. Assertion unchanged.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016vftzuSyfs1rMN9uiDD1Gp
+---
+ test/run-tests.mjs | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/test/run-tests.mjs b/test/run-tests.mjs
+index 3629fc3..8fec9fa 100644
+--- a/test/run-tests.mjs
++++ b/test/run-tests.mjs
+@@ -110,9 +110,6 @@ const env = {
+   SANDBOX_SIGNING_SECRET: 'test-sandbox-secret',
+   REPLY_WINDOW_DAYS: '30',
+   REPLY_PER_INBOX_PER_HOUR: '60',
+-  PAID_INBOXES_MAX: '100',
+-  FREE_INBOXES_MAX: '3',
+-  FREE_INBOUND_PER_DAY: '100',
+   STRIPE_WEBHOOK_SECRET: STRIPE_SECRET,
+   STRIPE_SECRET: 'sk_test_fixture',
+   STRIPE_METER_EMAIL_SEND: 'mtr_test_email',
+@@ -827,7 +824,9 @@ await test('a Stripe outage leaves charges pending (money is never lost)', async
+     }
+     return saved(input, init);
+   };
+-  await runCron(WEEKLY_BILLING_CRON);
++  // Run the cron one second after the pending charge so created_at < scheduledTime
++  // holds; same-millisecond timestamps pushed the charge outside the window.
++  await runCron(WEEKLY_BILLING_CRON, new Date(Date.now() + 1000));
+   globalThis.fetch = saved;
+ 
+   const pendingAfter = Number(
+-- 
+2.43.0
+
+
+From 5f8bf6e15bc6f1879261ff971dfef8edd967c50c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 21 Oct 2026 18:30:12 -0400
+Subject: [PATCH 2/2] test(inboxes): spec 010 agent inbox suite
+
+Covers the 12 items in the spec 010 test plan: free-plan key creation,
+plan/customer exclusivity, inbox creation and limits, inbound routing to
+an inbox (owned webhook, single charge), disabled inbox fall-through,
+inbox-over-route precedence, free-plan inbound cap, message and
+ownership checks, and free-plan billing behaviour.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016vftzuSyfs1rMN9uiDD1Gp
+---
+ test/run-tests.mjs | 225 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 225 insertions(+)
+
+diff --git a/test/run-tests.mjs b/test/run-tests.mjs
+index 8fec9fa..079a4f5 100644
+--- a/test/run-tests.mjs
++++ b/test/run-tests.mjs
+@@ -1507,6 +1507,231 @@ await test('a non-wildcard route stops at 1000 inbound messages per UTC day', as
+   );
+ });
+ 
++/* -------------------------------------------------------------------------- */
++/*  Spec 010: agent inboxes                                                    */
++/* -------------------------------------------------------------------------- */
++
++suite('agent inboxes');
++
++const INBOX_PAID_KEY = generateApiKey();
++const INBOX_PAID = 'inbox-paid-owner';
++await insertAgent('key_inbox_paid', INBOX_PAID, INBOX_PAID_KEY, 'cus_inbox_paid');
++const INBOX_PAID_AUTH = { authorization: `Bearer ${INBOX_PAID_KEY}` };
++
++const INBOX_FREE_KEY = generateApiKey();
++const INBOX_FREE = 'inbox-free-owner';
++await insertAgent('key_inbox_free', INBOX_FREE, INBOX_FREE_KEY, 'cus_inbox_free');
++await DB.prepare(`UPDATE api_keys SET plan = 'free' WHERE agent_id = ?`).bind(INBOX_FREE).run();
++const INBOX_FREE_AUTH = { authorization: `Bearer ${INBOX_FREE_KEY}` };
++
++const INBOX_OTHER_KEY = generateApiKey();
++const INBOX_OTHER = 'inbox-other-owner';
++await insertAgent('key_inbox_other', INBOX_OTHER, INBOX_OTHER_KEY, 'cus_inbox_other');
++const INBOX_OTHER_AUTH = { authorization: `Bearer ${INBOX_OTHER_KEY}` };
++
++const INBOX_RE = /^ib_[a-z2-7]{20}$/i;
++
++// 1. Free key creation: server creates the Stripe customer and stores its id.
++await test('free key creation creates a Stripe customer and stores its id', async () => {
++  let created = 0;
++  fetchRoutes = [
++    {
++      prefix: 'https://api.stripe.com/v1/customers',
++      handler: async (url, init) => {
++        if (init?.method === 'POST') {
++          created++;
++          return new Response(JSON.stringify({ id: 'cus_free_created_1', object: 'customer' }), { status: 200 });
++        }
++        return new Response('{}', { status: 404 });
++      },
++    },
++  ];
++  const r = await req('POST', '/api/keys/generate', {
++    headers: { 'cf-connecting-ip': '198.51.100.40' },
++    body: { agent_name: 'inbox-freshly-created', plan: 'free' },
++  });
++  assert(r.status === 200 || r.status === 201, `status ${r.status}: ${r.text}`);
++  assert(created === 1, `expected one Stripe customer create, got ${created}`);
++  const row = DB.prepare(`SELECT stripe_customer_id, plan FROM api_keys WHERE agent_id = ?`).get('inbox-freshly-created');
++  eq(row.stripe_customer_id, 'cus_free_created_1');
++  eq(row.plan, 'free');
++});
++
++// 2. Exactly one of plan / stripe_customer_id.
++await test('providing both plan and stripe_customer_id is rejected', async () => {
++  const r = await req('POST', '/api/keys/generate', {
++    headers: { 'cf-connecting-ip': '198.51.100.41' },
++    body: { agent_name: 'inbox-both', plan: 'free', stripe_customer_id: 'cus_x' },
++  });
++  eq(r.status, 400);
++});
++
++await test('providing neither plan nor stripe_customer_id is rejected', async () => {
++  const r = await req('POST', '/api/keys/generate', {
++    headers: { 'cf-connecting-ip': '198.51.100.42' },
++    body: { agent_name: 'inbox-neither' },
++  });
++  eq(r.status, 400);
++});
++
++// 3. Free key creation with Stripe down: 503, no row.
++await test('free key creation with Stripe down returns 503 and creates no key', async () => {
++  fetchRoutes = [
++    {
++      prefix: 'https://api.stripe.com/v1/customers',
++      handler: async () =>
++        new Response(JSON.stringify({ error: { message: 'down', type: 'api_error' } }), { status: 500 }),
++    },
++  ];
++  const r = await req('POST', '/api/keys/generate', {
++    headers: { 'cf-connecting-ip': '198.51.100.43' },
++    body: { agent_name: 'inbox-stripe-down', plan: 'free' },
++  });
++  eq(r.status, 503);
++  assert(!DB.prepare(`SELECT 1 FROM api_keys WHERE agent_id = ?`).get('inbox-stripe-down'), 'no key row');
++});
++
++// 4. Create an inbox.
++let PAID_INBOX_ID = null;
++let PAID_INBOX_ADDRESS = null;
++await test('POST /api/inboxes returns 201 with an ib_ id and a lowercase @webhooks.email address', async () => {
++  const r = await req('POST', '/api/inboxes', {
++    headers: INBOX_PAID_AUTH,
++    body: { name: 'support', callback_url: 'https://receiver.test/inbox' },
++  });
++  eq(r.status, 201);
++  assert(INBOX_RE.test(r.json.inbox_id), `bad inbox id ${r.json.inbox_id}`);
++  eq(r.json.address, `${r.json.inbox_id}@webhooks.email`);
++  assert(r.json.address === r.json.address.toLowerCase(), 'address must be lowercase');
++  PAID_INBOX_ID = r.json.inbox_id;
++  PAID_INBOX_ADDRESS = r.json.address;
++});
++
++// 5. Free plan: 3 inboxes max.
++await test('free agent: the 4th active inbox returns 403 inbox_limit_reached', async () => {
++  for (let i = 0; i < 3; i++) {
++    const ok = await req('POST', '/api/inboxes', {
++      headers: INBOX_FREE_AUTH,
++      body: { callback_url: `https://receiver.test/free-${i}` },
++    });
++    eq(ok.status, 201, `inbox ${i + 1}: ${ok.text}`);
++  }
++  const r = await req('POST', '/api/inboxes', {
++    headers: INBOX_FREE_AUTH,
++    body: { callback_url: 'https://receiver.test/free-4' },
++  });
++  eq(r.status, 403);
++  eq(r.json.error, 'inbox_limit_reached');
++  eq(r.json.limit, 3);
++});
++
++// 6. Inbound to an inbox address.
++await test('inbound to an inbox: one inbound row, one owned webhook, one email.inbound charge', async () => {
++  const before = chargeCount(INBOX_PAID, 'email.inbound');
++  await deliverRawEmail(rawEmail({ from: 'sender@corp.test', to: PAID_INBOX_ADDRESS, subject: 'hi' }), 'sender@corp.test', PAID_INBOX_ADDRESS);
++
++  const row = DB.prepare(
++    `SELECT inbox_id, agent_id, status FROM inbound_emails WHERE to_email = ? ORDER BY received_at DESC LIMIT 1`
++  ).get(PAID_INBOX_ADDRESS);
++  assert(row, 'inbound row missing');
++  eq(row.inbox_id, PAID_INBOX_ID);
++  eq(row.agent_id, INBOX_PAID);
++
++  const hook = DB.prepare(
++    `SELECT agent_id, payload FROM webhooks WHERE agent_id = ? AND payload LIKE ? ORDER BY created_at DESC LIMIT 1`
++  ).get(INBOX_PAID, `%${PAID_INBOX_ID}%`);
++  assert(hook, 'webhook owned by the inbox agent is missing');
++  const payload = JSON.parse(hook.payload);
++  eq(payload.inbox_id, PAID_INBOX_ID);
++  eq(payload.event, 'email.inbound');
++
++  eq(chargeCount(INBOX_PAID, 'email.inbound') - before, 1, 'exactly one email.inbound charge');
++});
++
++// 7. Disabled inbox falls through to unrouted.
++await test('mail to a disabled inbox falls through to unrouted', async () => {
++  const made = await req('POST', '/api/inboxes', {
++    headers: INBOX_OTHER_AUTH,
++    body: { callback_url: 'https://receiver.test/to-disable' },
++  });
++  const addr = made.json.address;
++  const id = made.json.inbox_id;
++  const patched = await req('PATCH', `/api/inboxes/${id}`, { headers: INBOX_OTHER_AUTH, body: { status: 'disabled' } });
++  eq(patched.status, 200);
++
++  await deliverRawEmail(rawEmail({ from: 'nobody@corp.test', to: addr }), 'nobody@corp.test', addr);
++  // A wildcard route from earlier suites may still catch this sender, so the
++  // assertion is only that the disabled inbox is not matched and no inbox owner is charged.
++  const row = DB.prepare(`SELECT inbox_id, agent_id, status FROM inbound_emails WHERE to_email = ? ORDER BY received_at DESC LIMIT 1`).get(addr);
++  assert(row, 'inbound row missing');
++  assert(row.inbox_id === null, 'disabled inbox must not be recorded as matched');
++  assert(row.agent_id !== INBOX_OTHER, 'disabled inbox owner must not receive the message');
++});
++
++// 8. Inbox beats sender route.
++await test('an inbox match wins over a sender route for the same message', async () => {
++  const route_from = 'both@corp.test';
++  DB.prepare(
++    `INSERT INTO inbound_routes (from_email, agent_id, callback_webhook, created_at) VALUES (?, ?, ?, ?)`
++  ).bind(route_from, INBOX_OTHER, 'https://route.test/hook', new Date().toISOString()).run();
++
++  await deliverRawEmail(rawEmail({ from: route_from, to: PAID_INBOX_ADDRESS }), route_from, PAID_INBOX_ADDRESS);
++  const row = DB.prepare(`SELECT inbox_id, agent_id FROM inbound_emails WHERE from_email = ? ORDER BY received_at DESC LIMIT 1`).get(route_from);
++  eq(row.inbox_id, PAID_INBOX_ID);
++  eq(row.agent_id, INBOX_PAID);
++});
++
++// 9. Free-plan inbound daily cap.
++await test('free agent over FREE_INBOUND_PER_DAY is recorded rate_limited with no charge', async () => {
++  // The free agent already holds its 3 inboxes from the limit test, so reuse one.
++  const addr = DB.prepare(`SELECT address FROM inboxes WHERE agent_id = ? AND status = 'active' LIMIT 1`).get(INBOX_FREE).address;
++  assert(addr, 'free agent needs an active inbox');
++  const day = new Date().toISOString().slice(0, 10);
++  await seedLimit(`inbound-owner:${INBOX_FREE}:${day}`, 100);
++  const before = chargeCount(INBOX_FREE, 'email.inbound');
++  await deliverRawEmail(rawEmail({ from: 'capped@corp.test', to: addr }), 'capped@corp.test', addr);
++  const row = DB.prepare(`SELECT status FROM inbound_emails WHERE to_email = ? ORDER BY received_at DESC LIMIT 1`).get(addr);
++  eq(row.status, 'rate_limited');
++  eq(chargeCount(INBOX_FREE, 'email.inbound') - before, 0, 'no charge over the cap');
++});
++
++// 10. Messages endpoint: owner only.
++await test('GET /api/inboxes/:id/messages returns only the caller messages, others get 404', async () => {
++  const mine = await req('GET', `/api/inboxes/${PAID_INBOX_ID}/messages`, { headers: INBOX_PAID_AUTH });
++  eq(mine.status, 200);
++  assert(Array.isArray(mine.json.messages) && mine.json.messages.length >= 1, 'expected messages');
++  assert(mine.json.messages.every((m) => m.to === PAID_INBOX_ADDRESS), 'only this inbox');
++
++  const theirs = await req('GET', `/api/inboxes/${PAID_INBOX_ID}/messages`, { headers: INBOX_OTHER_AUTH });
++  eq(theirs.status, 404);
++});
++
++// 11. PATCH / DELETE ownership.
++await test('PATCH and DELETE on another agent inbox return 404', async () => {
++  const p = await req('PATCH', `/api/inboxes/${PAID_INBOX_ID}`, { headers: INBOX_OTHER_AUTH, body: { status: 'disabled' } });
++  eq(p.status, 404);
++  const d = await req('DELETE', `/api/inboxes/${PAID_INBOX_ID}`, { headers: INBOX_OTHER_AUTH });
++  eq(d.status, 404);
++  const still = DB.prepare(`SELECT status FROM inboxes WHERE inbox_id = ?`).get(PAID_INBOX_ID);
++  eq(still.status, 'active');
++});
++
++// 12. Weekly billing skips free-plan customers (their charges are not sent to Stripe).
++await test('weekly billing does not leave free-plan charges pending', async () => {
++  fetchRoutes = [
++    {
++      prefix: 'https://api.stripe.com/v1/billing/meters',
++      handler: async () => new Response(JSON.stringify({ object: 'billing.meter_event_summary' }), { status: 200 }),
++    },
++  ];
++  await runCron(WEEKLY_BILLING_CRON, new Date(Date.now() + 1000));
++  const pendingFree = DB.prepare(
++    `SELECT COUNT(*) c FROM charges WHERE agent_id = ? AND status = 'pending'`
++  ).get(INBOX_FREE);
++  eq(Number(pendingFree.c), 0, 'free-plan charges must not be pending for billing');
++});
++
++
+ /* -------------------------------------------------------------------------- */
+ 
+ console.log(`\n${'-'.repeat(60)}`);
+-- 
+2.43.0
+

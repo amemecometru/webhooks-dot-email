@@ -1507,6 +1507,21 @@ await test('a non-wildcard route stops at 1000 inbound messages per UTC day', as
   );
 });
 
+// MCP authentication
+await test('MCP rejects a missing API key', async () => {
+  const response = await worker.fetch(
+    new Request('https://mcp.webhooks.email/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    }),
+    env,
+    makeCtx()
+  );
+
+  assert(response.status === 401);
+});
+
 /* -------------------------------------------------------------------------- */
 
 console.log(`\n${'-'.repeat(60)}`);
@@ -1518,3 +1533,4 @@ if (failures.length) {
   process.exit(1);
 }
 console.log('all green');
+
