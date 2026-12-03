@@ -6,7 +6,14 @@ import { base, notFound, onError, requireAuth, trackMetrics } from './middleware
 import { sendWebhook, webhookStatus } from './api/webhooks';
 import { chargesSummaryRoute, emailStatus, sendEmailRoute } from './api/email';
 import { handleRawMessage, inboundRoute } from './api/inbound';
-import { createInbox, deleteInbox, inboxMessages, listInboxes, patchInbox, replyInbox } from './api/inboxes';
+import {
+  createInbox,
+  deleteInbox,
+  inboxMessages,
+  listInboxes,
+  patchInbox,
+  replyInbox,
+} from './api/inboxes';
 import { emailStatsRoute } from './api/stats';
 import { sandboxMessages, sandboxPage, sandboxSession } from './api/sandbox';
 import { stripeWebhook } from './api/stripe';
@@ -22,6 +29,7 @@ import { drainEmails, drainWebhooks, requeueStuckSends } from './lib/queue';
 import { weeklyBilling } from './lib/billing';
 import { purgeOldMessages } from './lib/retention';
 import { cleanupRateLimits } from './lib/rate-limit';
+import { handleMcpRequest } from './mcp/server';
 import { WEEKLY_BILLING_CRON } from './config/schedules';
 
 const app = new Hono<{ Bindings: Env; Variables: AppVars }>();
@@ -30,12 +38,6 @@ app.onError(onError);
 app.notFound(notFound);
 app.use('*', base);
 
-/**
- * Schema self-heal. ensureDB batches into a single D1 round trip and is
- * memoised per isolate, so this costs one round trip per cold start, not one
- * per request. A failure here is logged, not thrown: we would rather serve
- * traffic against a partially-created schema than 500 every request.
- */
 app.use('*', async (c, next) => {
   await ensureDB(c.env.DB).catch((err) =>
     console.error('ensureDB skipped:', (err as Error).message)
@@ -44,8 +46,7 @@ app.use('*', async (c, next) => {
 });
 
 /* -------------------------------------------------------------------------- */
-/*  Public routes                                                              */
-/*  Registered BEFORE any auth middleware.                                     */
+/* Public routes                                                              */
 /* -------------------------------------------------------------------------- */
 
 const index = (c: Context) =>
@@ -76,27 +77,15 @@ app.get('/status', status);
 app.get('/pricing', pricing);
 app.get('/leaderboard', leaderboardRoute);
 
-// Signature-authenticated, not bearer-authenticated.
 app.post('/stripe/webhook', stripeWebhook);
-
-// No-signup fast track (brief: agent has a working key in 10 seconds).
 app.post('/api/keys/generate', generateKey);
-
-// Public. Cloudflare Email Routing also enters via the `email()` export below;
-// this endpoint exists so inbound can be exercised with curl.
 app.post('/email/inbound', trackMetrics('email.inbound'), inboundRoute);
 
-// Public sandbox viewer (signed links).
 app.get('/sandbox/:token', sandboxPage);
 app.get('/sandbox/:token/messages.json', sandboxMessages);
 
 /* -------------------------------------------------------------------------- */
-/*  Authenticated routes                                                       */
-/*                                                                             */
-/*  NOTE: auth is attached with EXACT paths, never a '/segment/*' glob.        */
-/*  A glob like '/email/*' would also wrap the public /email/inbound route     */
-/*  above, because Hono runs every matching middleware in registration order  */
-/*  until one returns a response. Exact paths make that impossible.            */
+/* Authenticated routes                                                       */
 /* -------------------------------------------------------------------------- */
 
 const auth = requireAuth();
@@ -141,29 +130,36 @@ app.use('/api/inboxes/:inboxId/reply', auth);
 app.post('/api/inboxes/:inboxId/reply', replyInbox);
 
 /* -------------------------------------------------------------------------- */
-/*  Exports                                                                    */
+/* Exports                                                                    */
 /* -------------------------------------------------------------------------- */
 
 export default {
-  fetch: app.fetch,
+  fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    const host = new URL(request.url).hostname;
 
-  /**
-   * Cloudflare Email Routing "Send to a Worker" -> worker `senders`.
-   * This is the PRIMARY inbound path. It receives a raw MIME stream, not JSON.
-   */
-  async email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext) {
+    if (host === env.MCP_HOST) {
+      return handleMcpRequest(request, env, ctx);
+    }
+
+    return app.fetch(request, env, ctx);
+  },
+
+  async email(
+    message: ForwardableEmailMessage,
+    env: Env,
+    ctx: ExecutionContext
+  ) {
     await ensureDB(env.DB).catch((err) =>
       console.error('ensureDB skipped:', (err as Error).message)
     );
     await handleRawMessage(env, message, ctx);
   },
 
-  /**
-   * Cron schedules (see wrangler.jsonc triggers):
-   *   "* * * * *"   -> drain the D1 delivery queue, every minute
-   *   "0 0 * * 1"   -> weekly Stripe billing, Monday 00:00 UTC
-   */
-  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+  async scheduled(
+    controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext
+  ) {
     const task = (async () => {
       if (controller.cron === WEEKLY_BILLING_CRON) {
         await cleanupRateLimits(env.DB).catch((err) =>
@@ -180,7 +176,6 @@ export default {
 
       const batch = Number(env.DELIVERY_BATCH_SIZE || 25);
       const requeued = await requeueStuckSends(env);
-
       const webhooks = await drainWebhooks(env, batch);
       const emails = await drainEmails(env, batch);
 
