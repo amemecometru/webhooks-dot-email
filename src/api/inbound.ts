@@ -70,8 +70,8 @@ async function insertInbound(
   await env.DB.prepare(
     `INSERT INTO inbound_emails
        (inbound_id, from_email, to_email, subject, body, agent_id, inbox_id, status, received_at,
-        message_id, in_reply_to, thread_id, reply_text, reply_text_confidence)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        message_id, in_reply_to, "references", thread_id, reply_text, reply_text_confidence)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       inboundId,
@@ -85,6 +85,7 @@ async function insertInbound(
       nowIso(),
       extras?.messageId ?? null,
       extras?.inReplyTo ?? null,
+      rec.references ?? null,
       extras?.threadId ?? null,
       extras?.replyText ?? null,
       extras?.replyConfidence ?? null
