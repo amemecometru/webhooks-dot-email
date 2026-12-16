@@ -8,7 +8,7 @@ import {
   weekWindow,
 } from '../db/queries';
 import { logChargeAsync } from '../lib/charge-logger';
-import { fastPathSend } from '../lib/queue';
+import { fastPathSend, notifyDelivery } from '../lib/queue';
 import { consumeLimit, rateLimitResponse, sendBucket, sendLimit } from '../lib/rate-limit';
 import { chargesSummaryQuerySchema, sendEmailSchema , type Ctx } from '../types';
 import { parseJson } from './webhooks';
@@ -93,6 +93,8 @@ export async function sendEmailRoute(c: Ctx): Promise<Response> {
     callbackWebhook,
     tags,
   });
+
+  c.executionCtx.waitUntil(notifyDelivery(c.env, { kind: 'email', id: messageId }));
 
   logChargeAsync(c.env, agent.agent_id, 'email.send', messageId);
 

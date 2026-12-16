@@ -1,6 +1,7 @@
 import parseMime from 'postal-mime';
 import type { Env, Ctx } from '../types';
 import { PRICING } from '../config/pricing';
+import { DEFAULT_MAIL_DOMAIN, domainOf } from '../config/domains';
 import { fanOutInbound, resolveInboundRoute, resolveInbox } from '../lib/queue';
 import { logChargeAsync, SYSTEM_AGENT_ID } from '../lib/charge-logger';
 import { consumeLimit } from '../lib/rate-limit';
@@ -70,8 +71,8 @@ async function insertInbound(
   await env.DB.prepare(
     `INSERT INTO inbound_emails
        (inbound_id, from_email, to_email, subject, body, agent_id, inbox_id, status, received_at,
-        message_id, in_reply_to, thread_id, reply_text, reply_text_confidence)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        message_id, in_reply_to, "references", thread_id, reply_text, reply_text_confidence)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       inboundId,
@@ -85,6 +86,7 @@ async function insertInbound(
       nowIso(),
       extras?.messageId ?? null,
       extras?.inReplyTo ?? null,
+      rec.references ?? null,
       extras?.threadId ?? null,
       extras?.replyText ?? null,
       extras?.replyConfidence ?? null
@@ -108,7 +110,7 @@ export async function storeInbound(env: Env, rec: InboundRecord): Promise<Inboun
   // Normalise the destination address.
   rec.to = (rec.to ?? '').toLowerCase();
 
-  const messageId = rec.messageId && rec.messageId.trim() ? rec.messageId.trim() : `<${inboundId}@webhooks.email>`;
+  const messageId = rec.messageId && rec.messageId.trim() ? rec.messageId.trim() : `<${inboundId}@${domainOf(rec.to)}>`;
   const { reply: replyText, confidence: replyConfidence } = extractReply(rec.body ?? '');
   const rootId =
     (rec.references || '').trim().split(/\s+/)[0] ||
@@ -228,6 +230,20 @@ export async function storeInbound(env: Env, rec: InboundRecord): Promise<Inboun
           console.error('rate_limit.error', (err as Error).message);
           capped = true;
         }
+      }
+    }
+
+    // A custom mail domain has an additional per-domain daily cap.
+    const toDomain = domainOf(rec.to);
+    if (!capped && toDomain !== DEFAULT_MAIL_DOMAIN) {
+      const domainLimit = Number(env.INBOUND_PER_DOMAIN_PER_DAY || 5000);
+      const domainBucket = `inbound-domain:${toDomain}:${utcDay()}`;
+      try {
+        const allowance = await consumeLimit(env.DB, domainBucket, domainLimit, 24 * 60 * 60);
+        capped = !allowance.allowed;
+      } catch (err) {
+        console.error('rate_limit.error', (err as Error).message);
+        capped = true;
       }
     }
 

@@ -1,5 +1,6 @@
 import { EmailMessage } from 'cloudflare:email';
 import type { Env } from '../types';
+import { domainOf } from '../config/domains';
 
 /**
  * Thin wrapper over the Cloudflare Email binding.
@@ -48,7 +49,7 @@ function buildMime(opts: {
     `To: ${opts.to}`,
     `Subject: ${encodeHeaderValue(opts.subject)}`,
     `Date: ${opts.date}`,
-    `Message-ID: <${opts.messageId}@webhooks.email>`,
+    `Message-ID: <${opts.messageId}@${domainOf(opts.from)}>`,
     `MIME-Version: 1.0`,
   ];
   if (opts.replyTo) headers.push(`Reply-To: ${opts.replyTo}`);

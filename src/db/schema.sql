@@ -6,6 +6,11 @@
 -- per-minute cron (`* * * * *`) drains them with exponential backoff. This keeps
 -- the "return 202 immediately" contract while surviving Worker eviction, because
 -- pending work lives in D1 rather than in an in-memory waitUntil().
+--
+-- This file is the FRESH-INSTALL schema and is idempotent: every statement is
+-- CREATE ... IF NOT EXISTS or INSERT OR IGNORE. It contains NO ALTER TABLE.
+-- Patching an existing database is done with numbered files in
+-- src/db/migrations/, never by editing this file.
 
 PRAGMA foreign_keys = ON;
 
@@ -81,6 +86,9 @@ CREATE TABLE IF NOT EXISTS emails (
   last_error        TEXT,
   created_at        TEXT NOT NULL,
   delivered_at      TEXT,
+  tags              TEXT,
+  in_reply_to       TEXT,
+  "references"      TEXT,
   FOREIGN KEY(agent_id) REFERENCES api_keys(agent_id)
 );
 
@@ -97,8 +105,14 @@ CREATE TABLE IF NOT EXISTS inbound_emails (
   inbox_id            TEXT,              -- set when an inbox matched
   forwarded_event_id  TEXT,               -- webhooks.event_id if we fanned it out
   forwarded_to_webhook INTEGER NOT NULL DEFAULT 0,
-  status              TEXT NOT NULL DEFAULT 'accepted', -- accepted|rejected_auth|unrouted|rate_limited
-  received_at         TEXT NOT NULL
+  status              TEXT NOT NULL DEFAULT 'accepted', -- accepted|rejected_auth|rejected_sender|unrouted|rate_limited
+  received_at         TEXT NOT NULL,
+  message_id          TEXT,
+  in_reply_to         TEXT,
+  thread_id           TEXT,
+  reply_text          TEXT,
+  reply_text_confidence TEXT,
+  "references"        TEXT
 );
 
 -- ---------------------------------------------------------------------------
@@ -113,7 +127,6 @@ CREATE TABLE IF NOT EXISTS inbound_routes (
   FOREIGN KEY(agent_id) REFERENCES api_keys(agent_id)
 );
 
-
 -- ---------------------------------------------------------------------------
 -- Agent inboxes
 -- ---------------------------------------------------------------------------
@@ -125,10 +138,26 @@ CREATE TABLE IF NOT EXISTS inboxes (
   callback_url  TEXT NOT NULL,
   status        TEXT NOT NULL DEFAULT 'active',  -- active | disabled
   created_at    TEXT NOT NULL,
+  allowed_senders TEXT,                     -- JSON array of addresses or @domains
+  domain        TEXT NOT NULL DEFAULT 'webhooks.email', -- mail domain of address
   FOREIGN KEY(agent_id) REFERENCES api_keys(agent_id)
 );
-CREATE INDEX IF NOT EXISTS idx_inboxes_agent ON inboxes(agent_id);
-ALTER TABLE inboxes ADD COLUMN allowed_senders TEXT;
+
+-- ---------------------------------------------------------------------------
+-- Mail domains (Spec 014): managed subdomains of webhooks.email
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS domains (
+  domain_id        TEXT PRIMARY KEY,           -- dm_<20 base32>
+  agent_id         TEXT NOT NULL,
+  hostname         TEXT UNIQUE NOT NULL,       -- acme.webhooks.email, lowercase
+  kind             TEXT NOT NULL,              -- managed | customer
+  inbound_status   TEXT NOT NULL DEFAULT 'pending',  -- pending | active | disabled
+  sending_status   TEXT NOT NULL DEFAULT 'none',     -- none | pending | active
+  sending_verified_at TEXT,
+  inbox_max        INTEGER,                   -- NULL = use CUSTOM_DOMAIN_INBOX_MAX
+  created_at       TEXT NOT NULL,
+  FOREIGN KEY(agent_id) REFERENCES api_keys(agent_id)
+);
 
 -- ---------------------------------------------------------------------------
 -- Charges (metering)
@@ -199,20 +228,12 @@ CREATE INDEX IF NOT EXISTS idx_inbound_from     ON inbound_emails(from_email);
 CREATE INDEX IF NOT EXISTS idx_inbound_received ON inbound_emails(received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_inbound_inbox ON inbound_emails(inbox_id);
 CREATE INDEX IF NOT EXISTS idx_inbound_inbox_received ON inbound_emails(inbox_id, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inbound_thread ON inbound_emails(inbox_id, thread_id, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inbound_sender_inbox ON inbound_emails(inbox_id, from_email);
 CREATE INDEX IF NOT EXISTS idx_charges_agent   ON charges(agent_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_charges_period  ON charges(status, period_start);
 CREATE INDEX IF NOT EXISTS idx_charges_run     ON charges(agent_id, period_start);
 CREATE INDEX IF NOT EXISTS idx_keys_lookup    ON api_keys(key_lookup);
 CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start);
-
--- Spec 012: tags on outbound emails
-ALTER TABLE emails ADD COLUMN tags TEXT;
-
--- Spec 013
-ALTER TABLE inbound_emails ADD COLUMN message_id TEXT;
-ALTER TABLE inbound_emails ADD COLUMN in_reply_to TEXT;
-ALTER TABLE inbound_emails ADD COLUMN thread_id TEXT;
-ALTER TABLE inbound_emails ADD COLUMN reply_text TEXT;
-ALTER TABLE inbound_emails ADD COLUMN reply_text_confidence TEXT;
-CREATE INDEX IF NOT EXISTS idx_inbound_thread ON inbound_emails(inbox_id, thread_id, received_at DESC);
-CREATE INDEX IF NOT EXISTS idx_inbound_sender_inbox ON inbound_emails(inbox_id, from_email);
+CREATE INDEX IF NOT EXISTS idx_inboxes_agent ON inboxes(agent_id);
+CREATE INDEX IF NOT EXISTS idx_domains_agent ON domains(agent_id);

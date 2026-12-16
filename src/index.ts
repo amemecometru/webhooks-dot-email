@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import type { AppVars, Env } from './types';
+import type { AppVars, DeliveryJob, Env } from './types';
 import { ensureDB } from './db/init';
 import { base, notFound, onError, requireAuth, trackMetrics } from './middleware';
 import { sendWebhook, webhookStatus } from './api/webhooks';
@@ -17,6 +17,7 @@ import {
 import { emailStatsRoute } from './api/stats';
 import { sandboxMessages, sandboxPage, sandboxSession } from './api/sandbox';
 import { stripeWebhook } from './api/stripe';
+import { createDomain, deleteDomain, listDomains } from './api/domains';
 import {
   createInboundRoute,
   generateKey,
@@ -25,7 +26,7 @@ import {
   pricing,
   status,
 } from './api/meta';
-import { drainEmails, drainWebhooks, requeueStuckSends } from './lib/queue';
+import { drainEmails, drainWebhooks, processEmailById, processWebhookById, requeueStuckSends } from './lib/queue';
 import { weeklyBilling } from './lib/billing';
 import { purgeOldMessages } from './lib/retention';
 import { cleanupRateLimits } from './lib/rate-limit';
@@ -129,6 +130,13 @@ app.get('/api/inboxes/:inboxId/messages', inboxMessages);
 app.use('/api/inboxes/:inboxId/reply', auth);
 app.post('/api/inboxes/:inboxId/reply', replyInbox);
 
+app.use('/api/domains', auth);
+app.get('/api/domains', listDomains);
+app.post('/api/domains', createDomain);
+
+app.use('/api/domains/:domainId', auth);
+app.delete('/api/domains/:domainId', deleteDomain);
+
 /* -------------------------------------------------------------------------- */
 /* Exports                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -159,8 +167,7 @@ export default {
     controller: ScheduledController,
     env: Env,
     ctx: ExecutionContext
-  ) {
-    const task = (async () => {
+  ) {    const task = (async () => {
       if (controller.cron === WEEKLY_BILLING_CRON) {
         await cleanupRateLimits(env.DB).catch((err) =>
           console.error('rate_limits cleanup failed:', (err as Error).message)
@@ -200,6 +207,28 @@ export default {
 
     ctx.waitUntil(task);
   },
-} satisfies ExportedHandler<Env>;
+
+  /**
+   * Queue consumer: deliver one job now instead of waiting for the cron.
+   * Ack/retry is per message; a retry leaves the D1 row queued, and the cron
+   * remains the safety net for anything the queue drops.
+   */
+  async queue(batch: MessageBatch<DeliveryJob>, env: Env, _ctx: ExecutionContext) {
+    for (const msg of batch.messages) {
+      try {
+        const job = msg.body;
+        const result =
+          job.kind === 'webhook'
+            ? await processWebhookById(env, job.id)
+            : await processEmailById(env, job.id);
+        if (result === 'rescheduled') msg.retry({ delaySeconds: 60 });
+        else msg.ack();
+      } catch (err) {
+        console.error('queue.delivery_failed', (err as Error).message);
+        msg.retry({ delaySeconds: 60 });
+      }
+    }
+  },
+} satisfies ExportedHandler<Env, DeliveryJob>;
 
 export { app };

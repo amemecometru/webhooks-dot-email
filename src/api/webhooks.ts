@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { PRICING } from '../config/pricing';
 import { enqueueWebhook, getWebhook } from '../db/queries';
 import { logChargeAsync } from '../lib/charge-logger';
+import { notifyDelivery } from '../lib/queue';
 import { consumeLimit, rateLimitResponse, sendBucket, sendLimit } from '../lib/rate-limit';
 import { sendWebhookSchema , type Ctx } from '../types';
 
@@ -48,7 +49,10 @@ export async function sendWebhook(c: Ctx): Promise<Response> {
     notifyUrl: input.callback_webhook ?? agent.default_callback_webhook ?? null,
   });
 
-  // 2. Meter it.
+  // 2. Nudge the queue so delivery starts now instead of on the next cron.
+  c.executionCtx.waitUntil(notifyDelivery(c.env, { kind: 'webhook', id: eventId }));
+
+  // 3. Meter it.
   logChargeAsync(c.env, agent.agent_id, 'webhook.send', eventId);
 
   console.log(

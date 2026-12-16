@@ -6,5 +6,6 @@
 /** Weekly Stripe billing, Monday 00:00 UTC. */
 export const WEEKLY_BILLING_CRON = '0 0 * * 1';
 
-/** Per-minute D1 queue drain (the default branch in `scheduled()`). */
-export const DRAIN_CRON = '* * * * *';
+/** Safety-net D1 queue drain (the default branch in `scheduled()`). The
+ *  delivery queue is the primary path; this catches rows it misses. */
+export const DRAIN_CRON = '*/15 * * * *';

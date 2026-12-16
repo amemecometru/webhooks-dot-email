@@ -1,4 +1,4 @@
-import type { EmailRow, Env, WebhookRow } from '../types';
+import type { DeliveryJob, EmailRow, Env, WebhookRow } from '../types';
 import { PRICING } from '../config/pricing';
 import { sendEmail } from './email-service';
 import {
@@ -27,38 +27,82 @@ import {
 
 const USER_AGENT = 'webhooks.email/1.0 (+https://webhooks.email)';
 
+/**
+ * Nudge the delivery queue. Best-effort by design: the D1 row was already
+ * written, so a failed send only costs latency (the cron safety net picks the
+ * row up later), never the delivery itself.
+ */
+export async function notifyDelivery(env: Env, job: DeliveryJob): Promise<void> {
+  try {
+    await env.DELIVERY_QUEUE?.send(job);
+  } catch (err) {
+    console.error('delivery queue send failed:', (err as Error).message);
+  }
+}
+
 export interface DrainResult {
   webhooks: { claimed: number; delivered: number; failed: number; rescheduled: number };
   emails: { claimed: number; sent: number; failed: number; rescheduled: number };
 }
 
 export async function drainWebhooks(env: Env, limit: number): Promise<DrainResult['webhooks']> {
-  const maxAttempts = Number(env.MAX_RETRIES || 5);
   const timeoutMs = Number(env.WEBHOOK_TIMEOUT_MS || 10_000);
 
   const rows = await claimDueWebhooks(env.DB, limit);
   const result = { claimed: rows.length, delivered: 0, failed: 0, rescheduled: 0 };
   if (rows.length === 0) return result;
 
-  const outcomes = await Promise.all(rows.map((row) => deliverWebhook(env, row, timeoutMs)));
+  const outcomes = await Promise.all(rows.map((row) => settleWebhook(env, row, timeoutMs)));
 
-  for (const [row, outcome] of rows.map((r, i) => [r, outcomes[i]] as const)) {
-    if (outcome.ok) {
-      await markWebhookDelivered(env.DB, row.event_id, outcome.status);
-      result.delivered++;
-      await fanOutStatusCallback(env, row, 'webhook.delivered', outcome.status);
-    } else {
-      await markWebhookRetry(env.DB, row.event_id, row.delivery_attempts, maxAttempts, outcome.error);
-      if (row.delivery_attempts >= maxAttempts) {
-        result.failed++;
-        await fanOutStatusCallback(env, row, 'webhook.failed', null);
-      } else {
-        result.rescheduled++;
-      }
-    }
+  for (const outcome of outcomes) {
+    if (outcome === 'delivered') result.delivered++;
+    else if (outcome === 'failed') result.failed++;
+    else result.rescheduled++;
   }
 
   return result;
+}
+
+type WebhookOutcomeKind = 'delivered' | 'failed' | 'rescheduled';
+
+/** Deliver one claimed webhook row and record the outcome. */
+async function settleWebhook(env: Env, row: WebhookRow, timeoutMs: number): Promise<WebhookOutcomeKind> {
+  const maxAttempts = Number(env.MAX_RETRIES || 5);
+  const outcome = await deliverWebhook(env, row, timeoutMs);
+
+  if (outcome.ok) {
+    await markWebhookDelivered(env.DB, row.event_id, outcome.status);
+    await fanOutStatusCallback(env, row, 'webhook.delivered', outcome.status);
+    return 'delivered';
+  }
+
+  await markWebhookRetry(env.DB, row.event_id, row.delivery_attempts, maxAttempts, outcome.error);
+  if (row.delivery_attempts >= maxAttempts) {
+    await fanOutStatusCallback(env, row, 'webhook.failed', null);
+    return 'failed';
+  }
+  return 'rescheduled';
+}
+
+/**
+ * Queue consumer entry: claim one specific webhook by id and deliver it now.
+ * Returns 'skipped' when the row is already delivered or claimed elsewhere.
+ */
+export async function processWebhookById(env: Env, eventId: string): Promise<WebhookOutcomeKind | 'skipped'> {
+  const row = await claimWebhookById(env.DB, eventId);
+  if (!row) return 'skipped';
+  return settleWebhook(env, row, Number(env.WEBHOOK_TIMEOUT_MS || 10_000));
+}
+
+async function claimWebhookById(db: D1Database, eventId: string): Promise<WebhookRow | null> {
+  return db
+    .prepare(
+      `UPDATE webhooks SET status = 'delivering', delivery_attempts = delivery_attempts + 1
+        WHERE event_id = ? AND status = 'queued'
+        RETURNING *`
+    )
+    .bind(eventId)
+    .first<WebhookRow>();
 }
 
 type Outcome = { ok: true; status: number } | { ok: false; error: string };
@@ -186,8 +230,7 @@ export async function drainEmails(env: Env, limit: number): Promise<DrainResult[
  * Attempt one send. On success marks 'sent'. On failure decides retry vs.
  * permanent failure. Used by both the fast path and the cron drain.
  */
-export async function attemptSend(env: Env, row: EmailRow, maxAttempts: number): Promise<Outcome> {
-  try {
+export async function attemptSend(env: Env, row: EmailRow, maxAttempts: number): Promise<Outcome> {  try {
     await sendEmail(env, {
       from: row.from_email,
       to: row.to_email,
@@ -220,6 +263,22 @@ export async function fastPathSend(env: Env, messageId: string): Promise<void> {
   const claimed = await claimById(env.DB, messageId);
   if (!claimed) return; // cron already owns it, or it went out
   await attemptSend(env, claimed, Number(env.MAX_RETRIES || 5));
+}
+
+/**
+ * Queue consumer entry for one email: claim by id and send now. Returns
+ * 'skipped' when the row was already sent or claimed elsewhere.
+ */
+export async function processEmailById(
+  env: Env,
+  messageId: string
+): Promise<'sent' | 'failed' | 'rescheduled' | 'skipped'> {
+  const claimed = await claimById(env.DB, messageId);
+  if (!claimed) return 'skipped';
+  const maxAttempts = Number(env.MAX_RETRIES || 5);
+  const outcome = await attemptSend(env, claimed, maxAttempts);
+  if (outcome.ok) return 'sent';
+  return claimed.attempts >= maxAttempts ? 'failed' : 'rescheduled';
 }
 
 async function claimById(db: D1Database, messageId: string): Promise<EmailRow | null> {
@@ -375,6 +434,7 @@ export async function fanOutInbound(
       attachments: [],
     },
   });
+  await notifyDelivery(env, { kind: 'webhook', id: eventId });
   return { eventId, agentId };
 }
 

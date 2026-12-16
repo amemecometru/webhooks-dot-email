@@ -3,9 +3,12 @@ import type { Ctx, Env } from '../types';
 import { inboxCreateSchema, inboxPatchSchema } from '../types';
 import { nowIso, utcDay } from '../db/queries';
 import { enqueueEmail, markEmailSent } from '../db/queries';
+import { notifyDelivery } from '../lib/queue';
 import { consumeLimit, rateLimitResponse } from '../lib/rate-limit';
 import { sendEmail } from '../lib/email-service';
 import { logChargeAsync } from '../lib/charge-logger';
+import { DEFAULT_MAIL_DOMAIN, domainOf, inboxAddress } from '../config/domains';
+import { provisionInboxAddress, usableDomain } from './domains';
 import { parseJson } from './webhooks';
 
 const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
@@ -22,6 +25,15 @@ function genInboxId(): string {
 function inboxLimit(env: Env, plan: 'free' | 'paid'): number {
   if (plan === 'free') return Number(env.FREE_INBOXES_MAX || 3);
   return Number(env.PAID_INBOXES_MAX || 100);
+}
+
+/** Active-inbox cap for one custom mail domain. */
+async function domainInboxLimit(env: Env, hostname: string): Promise<number> {
+  const row = await env.DB.prepare(`SELECT inbox_max FROM domains WHERE hostname = ?`)
+    .bind(hostname)
+    .first<{ inbox_max: number | null }>();
+  const configured = row?.inbox_max ?? Number(env.CUSTOM_DOMAIN_INBOX_MAX || 1000);
+  return Number(configured);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -55,20 +67,38 @@ export async function createInbox(c: Ctx): Promise<Response> {
   }
 
   const inboxId = genInboxId();
-  const address = `${inboxId}@webhooks.email`;
+  const domain = await usableDomain(c, input.domain ?? DEFAULT_MAIL_DOMAIN);
+  if (!domain) return c.json({ error: 'not_found' }, 404);
+  const address = inboxAddress(inboxId, domain);
+
+  if (domain !== DEFAULT_MAIL_DOMAIN) {
+    const domainMax = await domainInboxLimit(c.env, domain);
+    const domainCount = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM inboxes WHERE domain = ? AND status = 'active'`
+    )
+      .bind(domain)
+      .first<{ c: number }>();
+    if (Number(domainCount?.c ?? 0) >= domainMax) {
+      return c.json({ error: 'inbox_limit_reached', limit: domainMax }, 403);
+    }
+    const failed = await provisionInboxAddress(c, address);
+    if (failed) return failed;
+  }
+
   const createdAt = nowIso();
 
   await c.env.DB.prepare(
-    `INSERT INTO inboxes (inbox_id, agent_id, address, name, callback_url, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 'active', ?)`
+    `INSERT INTO inboxes (inbox_id, agent_id, address, name, callback_url, status, created_at, domain)
+     VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`
   )
-    .bind(inboxId, agent.agent_id, address, input.name ?? null, input.callback_url, createdAt)
+    .bind(inboxId, agent.agent_id, address, input.name ?? null, input.callback_url, createdAt, domain)
     .run();
 
   return c.json(
     {
       inbox_id: inboxId,
       address,
+      domain,
       callback_url: input.callback_url,
       status: 'active',
       created_at: createdAt,
@@ -84,7 +114,7 @@ export async function createInbox(c: Ctx): Promise<Response> {
 export async function listInboxes(c: Ctx): Promise<Response> {
   const agent = c.get('agent');
   const rows = await c.env.DB.prepare(
-    `SELECT inbox_id, address, name, callback_url, status, created_at
+    `SELECT inbox_id, address, domain, name, callback_url, status, created_at
        FROM inboxes
       WHERE agent_id = ?
       ORDER BY created_at DESC`
@@ -391,7 +421,7 @@ export async function replyInbox(c: Ctx): Promise<Response> {
   const messageId = `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
   const from = inbox.address;
   const subject = /^re:/i.test(inbound.subject) ? inbound.subject : `Re: ${inbound.subject}`;
-  const originalMessageId = inbound.message_id || `<${inbound.inbound_id}@webhooks.email>`;
+  const originalMessageId = inbound.message_id || `<${inbound.inbound_id}@${domainOf(from)}>`;
   const references = inbound.in_reply_to
     ? `${inbound.in_reply_to} ${originalMessageId}`
     : originalMessageId;
@@ -409,6 +439,7 @@ export async function replyInbox(c: Ctx): Promise<Response> {
   });
 
   logChargeAsync(c.env, agent.agent_id, 'email.send', messageId);
+  c.executionCtx.waitUntil(notifyDelivery(c.env, { kind: 'email', id: messageId }));
 
   // Fast path with threading headers.
   c.executionCtx.waitUntil(

@@ -576,8 +576,298 @@ await test('does not re-deliver an already-delivered event', async () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/*  Mail domains                                                               */
+/* -------------------------------------------------------------------------- */
+
+suite('mail domains');
+
+const cfState = { records: [], rules: [], routingEnabled: [] };
+function cfJson(data) {
+  return new Response(JSON.stringify(data), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+function installCfMock() {
+  cfState.records = [];
+  cfState.rules = [];
+  cfState.routingEnabled = [];
+  env.CF_API_TOKEN = 'cf-test-token';
+  env.CF_ZONE_ID = 'zone-test';
+  env.CF_ACCOUNT_ID = 'acct-test';
+  fetchRoutes = [
+    {
+      prefix: 'https://api.cloudflare.com/client/v4/zones/zone-test',
+      handler: async (url, init) => {
+        const u = new URL(url);
+        const method = init?.method ?? 'GET';
+        const path = u.pathname;
+        const body = init?.body ? JSON.parse(init.body) : null;
+        if (path.endsWith('/dns_records') && method === 'GET') {
+          const name = u.searchParams.get('name');
+          return cfJson({ success: true, result: cfState.records.filter((r) => r.name === name) });
+        }
+        if (path.endsWith('/dns_records') && method === 'POST') {
+          const rec = { id: `rec_${cfState.records.length + 1}`, ...body };
+          cfState.records.push(rec);
+          return cfJson({ success: true, result: rec });
+        }
+        if (path.endsWith('/email/routing/dns') && method === 'POST') {
+          cfState.routingEnabled.push(body.name);
+          return cfJson({ success: true, result: { name: body.name, enabled: true } });
+        }
+        if (path.endsWith('/email/routing/rules') && method === 'GET') {
+          return cfJson({ success: true, result: cfState.rules });
+        }
+        if (path.endsWith('/email/routing/rules') && method === 'POST') {
+          const rule = { id: `rule_${cfState.rules.length + 1}`, ...body };
+          cfState.rules.push(rule);
+          return cfJson({ success: true, result: rule });
+        }
+        if (path.includes('/email/routing/rules/') && method === 'DELETE') {
+          const id = path.split('/').pop();
+          cfState.rules = cfState.rules.filter((r) => r.id !== id);
+          return cfJson({ success: true, result: {} });
+        }
+        throw new Error(`cf mock: unhandled ${method} ${path}`);
+      },
+    },
+  ];
+}
+
+const otherAgentKey = generateApiKey();
+await DB.prepare(
+  `INSERT INTO api_keys (key_id, agent_id, agent_name, key_hash, key_lookup, stripe_customer_id, status, created_at)
+   VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`
+).bind(
+  'key_other2', 'other-agent-2', 'Other 2', await hashApiKey(otherAgentKey, 100000),
+  await keyLookupDigest(otherAgentKey), 'cus_other2', new Date().toISOString()
+).run();
+const OTHER_AUTH = { authorization: `Bearer ${otherAgentKey}` };
+
+let managedDomainId;
+
+await test('creating a managed subdomain provisions DNS + routing', async () => {
+  installCfMock();
+  const r = await req('POST', '/api/domains', {
+    headers: AUTH,
+    body: { hostname: 'ACME.webhooks.email' },
+  });
+  assert(r.status === 201, `status ${r.status}: ${r.text}`);
+  eq(r.json.hostname, 'acme.webhooks.email');
+  eq(r.json.inbound_status, 'active');
+  managedDomainId = r.json.domain_id;
+  assert(cfState.records.some((x) => x.type === 'AAAA' && x.proxied === true), 'missing proxied AAAA');
+  eq(cfState.records.filter((x) => x.type === 'MX').length, 3);
+  assert(cfState.records.some((x) => x.type === 'TXT' && /spf1/.test(x.content)), 'missing SPF');
+  eq(cfState.routingEnabled, ['acme.webhooks.email']);
+});
+
+await test('GET /api/domains lists only the caller domains', async () => {
+  const mine = await req('GET', '/api/domains', { headers: AUTH });
+  eq(mine.json.domains.length, 1);
+  eq(mine.json.domains[0].domain_id, managedDomainId);
+  const theirs = await req('GET', '/api/domains', { headers: OTHER_AUTH });
+  eq(theirs.json.domains.length, 0);
+});
+
+await test('a hostname owned by another agent is 409 domain_taken', async () => {
+  const r = await req('POST', '/api/domains', {
+    headers: OTHER_AUTH,
+    body: { hostname: 'acme.webhooks.email' },
+  });
+  eq(r.status, 409);
+  eq(r.json.error, 'domain_taken');
+});
+
+await test('reserved and non-managed hostnames are refused', async () => {
+  const reserved = await req('POST', '/api/domains', { headers: AUTH, body: { hostname: 'www.webhooks.email' } });
+  eq(reserved.status, 409);
+  eq(reserved.json.error, 'reserved_subdomain');
+  const foreign = await req('POST', '/api/domains', { headers: AUTH, body: { hostname: 'example.com' } });
+  eq(foreign.status, 400);
+  eq(foreign.json.error, 'unsupported_domain');
+});
+
+await test('an inbox on the subdomain gets its address and routing rule', async () => {
+  const r = await req('POST', '/api/inboxes', {
+    headers: AUTH,
+    body: { callback_url: 'https://agent.example.com/inbound', domain: 'acme.webhooks.email' },
+  });
+  assert(r.status === 201, `status ${r.status}: ${r.text}`);
+  assert(r.json.address.endsWith('@acme.webhooks.email'), r.json.address);
+  eq(r.json.domain, 'acme.webhooks.email');
+  const rule = cfState.rules.find((x) =>
+    (x.matchers ?? []).some((m) => m.value === r.json.address)
+  );
+  assert(rule, 'no routing rule created for the inbox address');
+});
+
+await test("an inbox cannot be created on another agent's domain", async () => {
+  const r = await req('POST', '/api/inboxes', {
+    headers: OTHER_AUTH,
+    body: { callback_url: 'https://agent.example.com/inbound', domain: 'acme.webhooks.email' },
+  });
+  eq(r.status, 404);
+});
+
+await test('provisioning without an API token says so', async () => {
+  const saved = { t: env.CF_API_TOKEN, z: env.CF_ZONE_ID };
+  delete env.CF_API_TOKEN;
+  const r = await req('POST', '/api/domains', { headers: AUTH, body: { hostname: 'nocfg.webhooks.email' } });
+  eq(r.status, 503);
+  eq(r.json.error, 'provisioning_not_configured');
+  env.CF_API_TOKEN = saved.t;
+  env.CF_ZONE_ID = saved.z;
+});
+
+await test('deleting a domain disables its inboxes and removes their rules', async () => {
+  const inboxes = (await DB.prepare(`SELECT inbox_id, address FROM inboxes WHERE domain = 'acme.webhooks.email'`).all()).results;
+  assert(inboxes.length === 1, `expected 1 inbox, got ${inboxes.length}`);
+  const r = await req('DELETE', `/api/domains/${managedDomainId}`, { headers: AUTH });
+  assert(r.status === 200, `status ${r.status}`);
+  eq(r.json.inbound_status, 'disabled');
+  const row = DB.prepare(`SELECT status FROM inboxes WHERE inbox_id = ?`).get(inboxes[0].inbox_id);
+  eq(row.status, 'disabled');
+  assert(!cfState.rules.some((x) => (x.matchers ?? []).some((m) => m.value === inboxes[0].address)), 'rule not removed');
+});
+
+delete env.CF_API_TOKEN;
+delete env.CF_ZONE_ID;
+delete env.CF_ACCOUNT_ID;
+fetchRoutes = [];
+
+/* -------------------------------------------------------------------------- */
 /*  POST /email/send                                                           */
 /* -------------------------------------------------------------------------- */
+
+/* -------------------------------------------------------------------------- */
+/*  Delivery queue                                                             */
+/* -------------------------------------------------------------------------- */
+
+suite('delivery queue');
+
+const { notifyDelivery, processWebhookById } = await import(
+  pathToFileURL(new URL('../src/lib/queue.ts', import.meta.url).pathname).href
+);
+const { enqueueEmail } = await import(
+  pathToFileURL(new URL('../src/db/queries.ts', import.meta.url).pathname).href
+);
+const { inboxAddress, domainOf } = await import(
+  pathToFileURL(new URL('../src/config/domains.ts', import.meta.url).pathname).href
+);
+
+function makeBatch(jobs) {
+  const messages = jobs.map((body) => ({
+    body,
+    attempts: 1,
+    acked: false,
+    retried: null,
+    ack() { this.acked = true; },
+    retry(opts) { this.retried = opts ?? {}; },
+  }));
+  return { messages, queue: 'webhook-delivery', retryAll() {}, ackAll() {} };
+}
+
+async function runQueue(jobs) {
+  const batch = makeBatch(jobs);
+  await worker.queue(batch, env, makeCtx());
+  return batch.messages;
+}
+
+await test('address helpers keep the default domain', async () => {
+  eq(inboxAddress('ib_abc'), 'ib_abc@webhooks.email');
+  eq(inboxAddress('ib_abc', 'ACME.webhooks.email.'), 'ib_abc@acme.webhooks.email');
+  eq(domainOf('x@Sub.Webhooks.Email'), 'sub.webhooks.email');
+  eq(domainOf('no-at-sign'), 'webhooks.email');
+});
+
+await test('notifyDelivery is best-effort with no queue bound', async () => {
+  await notifyDelivery(env, { kind: 'webhook', id: 'evt_none' });
+});
+
+await test('the request path nudges the queue with the event id', async () => {
+  const jobs = [];
+  env.DELIVERY_QUEUE = { async send(job) { jobs.push(job); } };
+  const r = await req('POST', '/webhooks/send', { headers: AUTH, body: validHook });
+  eq(jobs.length, 1);
+  eq(jobs[0], { kind: 'webhook', id: r.json.event_id });
+  delete env.DELIVERY_QUEUE;
+});
+
+await test('a webhook job is delivered and acked', async () => {
+  let received = 0;
+  fetchRoutes = [
+    {
+      prefix: 'https://receiver.test',
+      handler: async () => {
+        received++;
+        return new Response('ok', { status: 200 });
+      },
+    },
+  ];
+  const r = await req('POST', '/webhooks/send', {
+    headers: AUTH,
+    body: { ...validHook, to_webhook_url: 'https://receiver.test/q' },
+  });
+  const [msg] = await runQueue([{ kind: 'webhook', id: r.json.event_id }]);
+  eq(received, 1);
+  assert(msg.acked, 'message should be acked after delivery');
+  const row = DB.prepare(`SELECT status FROM webhooks WHERE event_id = ?`).get(r.json.event_id);
+  eq(row.status, 'delivered');
+});
+
+await test('a duplicate job is a no-op ack, not a second delivery', async () => {
+  let received = 0;
+  fetchRoutes = [
+    { prefix: 'https://receiver.test', handler: async () => { received++; return new Response('ok', { status: 200 }); } },
+  ];
+  const r = await req('POST', '/webhooks/send', {
+    headers: AUTH,
+    body: { ...validHook, to_webhook_url: 'https://receiver.test/dup' },
+  });
+  await runQueue([{ kind: 'webhook', id: r.json.event_id }]);
+  const [second] = await runQueue([{ kind: 'webhook', id: r.json.event_id }]);
+  eq(received, 1);
+  assert(second.acked, 'duplicate should be acked');
+});
+
+await test('a failing delivery retries the message and keeps the row queued', async () => {
+  fetchRoutes = [
+    { prefix: 'https://flaky.test', handler: async () => new Response('boom', { status: 500 }) },
+  ];
+  const r = await req('POST', '/webhooks/send', {
+    headers: AUTH,
+    body: { ...validHook, to_webhook_url: 'https://flaky.test/q' },
+  });
+  const [msg] = await runQueue([{ kind: 'webhook', id: r.json.event_id }]);
+  assert(msg.retried, 'message should ask for a retry');
+  const row = DB.prepare(`SELECT status FROM webhooks WHERE event_id = ?`).get(r.json.event_id);
+  eq(row.status, 'queued');
+});
+
+await test('an email job sends and acks', async () => {
+  const before = sentEmails.length;
+  const messageId = `msg_queuetest_${Date.now()}`;
+  await enqueueEmail(DB, {
+    messageId,
+    agentId: AGENT_ID,
+    to: 'user@example.com',
+    from: 'noreply@webhooks.email',
+    subject: 'Queue test',
+    body: 'hello',
+  });
+  const [msg] = await runQueue([{ kind: 'email', id: messageId }]);
+  eq(sentEmails.length, before + 1);
+  assert(msg.acked, 'sent email should be acked');
+  const row = DB.prepare(`SELECT status FROM emails WHERE message_id = ?`).get(messageId);
+  eq(row.status, 'sent');
+});
+
+await test('a job for a missing row is acked as skipped', async () => {
+  const [msg] = await runQueue([{ kind: 'webhook', id: 'evt_missing' }]);
+  assert(msg.acked, 'missing row should be acked');
+});
 
 suite('POST /email/send');
 

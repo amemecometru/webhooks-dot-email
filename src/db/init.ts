@@ -89,7 +89,8 @@ const STATEMENTS = [
     name TEXT,
     callback_url TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT 'webhooks.email'
   )`,
 
   `CREATE TABLE IF NOT EXISTS charges (
@@ -133,6 +134,19 @@ const STATEMENTS = [
     window_start TEXT NOT NULL
   )`,
 
+  `CREATE TABLE IF NOT EXISTS domains (
+    domain_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    hostname TEXT UNIQUE NOT NULL,
+    kind TEXT NOT NULL,
+    inbound_status TEXT NOT NULL DEFAULT 'pending',
+    sending_status TEXT NOT NULL DEFAULT 'none',
+    sending_verified_at TEXT,
+    inbox_max INTEGER,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(agent_id) REFERENCES api_keys(agent_id)
+  )`,
+
   `CREATE INDEX IF NOT EXISTS idx_webhooks_due   ON webhooks(status, next_attempt_at)`,
   `CREATE INDEX IF NOT EXISTS idx_emails_due     ON emails(status, next_attempt_at)`,
   `CREATE INDEX IF NOT EXISTS idx_emails_agent_created ON emails(agent_id, created_at DESC)`,
@@ -140,6 +154,7 @@ const STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_keys_lookup   ON api_keys(key_lookup)`,
   `CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start)`,
   `CREATE INDEX IF NOT EXISTS idx_inboxes_agent ON inboxes(agent_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_domains_agent ON domains(agent_id)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_inbox_received ON inbound_emails(inbox_id, received_at DESC)`,
 ];
 
@@ -168,6 +183,10 @@ export async function ensureDB(db: D1Database): Promise<void> {
       const inboxInfo = await db.prepare(`PRAGMA table_info(inboxes)`).all<{ name: string }>();
       if (!(inboxInfo.results ?? []).some((c) => c.name === 'allowed_senders')) {
         await db.prepare(`ALTER TABLE inboxes ADD COLUMN allowed_senders TEXT`).run();
+      }
+      // Spec 014: inbox mail domain (existing rows are on the default domain).
+      if (!(inboxInfo.results ?? []).some((c) => c.name === 'domain')) {
+        await db.prepare(`ALTER TABLE inboxes ADD COLUMN domain TEXT NOT NULL DEFAULT 'webhooks.email'`).run();
       }
       const inboundInfo = await db.prepare(`PRAGMA table_info(inbound_emails)`).all<{ name: string }>();
       const inboundCols = (inboundInfo.results ?? []).map((c) => c.name);

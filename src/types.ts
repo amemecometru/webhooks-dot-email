@@ -12,6 +12,7 @@ export interface Env {
   DB: D1Database;
   EMAIL: SendEmail;
   AI: Ai;
+  DELIVERY_QUEUE?: Queue<DeliveryJob>;
 
   ENVIRONMENT: string;
   API_HOST: string;
@@ -35,6 +36,9 @@ export interface Env {
   FREE_SEND_PER_MONTH: string;
   REPLY_WINDOW_DAYS: string;
   REPLY_PER_INBOX_PER_HOUR: string;
+  DOMAINS_MAX_PER_AGENT: string;
+  CUSTOM_DOMAIN_INBOX_MAX: string;
+  INBOUND_PER_DOMAIN_PER_DAY: string;
   SANDBOX_LINK_TTL_SECONDS: string;
   RETENTION_DAYS_FREE: string;
   RETENTION_DAYS_PAID: string;
@@ -45,10 +49,21 @@ export interface Env {
   STRIPE_METER_WEBHOOK_SEND?: string;
   STRIPE_METER_EMAIL_INBOUND?: string;
   SANDBOX_SIGNING_SECRET?: string;
+
+  // Cloudflare API access for domain provisioning (Spec 014). Optional: when
+  // unset, managed subdomains cannot be created and the API says so.
+  CF_API_TOKEN?: string;
+  CF_ZONE_ID?: string;
+  CF_ACCOUNT_ID?: string;
 }
 
-export type Agent = {
-  agent_id: string;
+/** A delivery nudge on the queue. The D1 row it names is the source of truth. */
+export interface DeliveryJob {
+  kind: 'webhook' | 'email';
+  id: string;
+}
+
+export type Agent = {  agent_id: string;
   key_id: string;
   stripe_customer_id: string;
   agent_name: string | null;
@@ -112,7 +127,7 @@ export const sendWebhookSchema = z
     to_webhook_url: httpsUrl,
     event_type: z.string().min(1).max(128),
     payload: z.unknown(),
-    headers: z.record(z.string().max(256)).optional(),
+    headers: z.record(z.string(), z.string().max(256)).optional(),
     callback_webhook: httpsUrl.optional(),
   })
   .strict();
@@ -201,10 +216,19 @@ export const inboxCreateSchema = z
   .object({
     name: z.string().max(64).optional(),
     callback_url: httpsUrl,
+    domain: z.string().min(4).max(253).optional(),
   })
   .strict();
 
 export type InboxCreateRequest = z.infer<typeof inboxCreateSchema>;
+
+export const domainCreateSchema = z
+  .object({
+    hostname: z.string().min(4).max(253),
+  })
+  .strict();
+
+export type DomainCreateRequest = z.infer<typeof domainCreateSchema>;
 
 export const inboxPatchSchema = z
   .object({

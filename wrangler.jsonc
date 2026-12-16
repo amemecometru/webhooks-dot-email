@@ -3,16 +3,19 @@
   "name": "senders",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-27",
+  "compatibility_flags": ["nodejs_compat"],
 
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 1
+    "head_sampling_rate": 0.1,
+    "traces": { "enabled": true }
   },
 
-  "workers_dev": true,
-  "preview_urls": true,
+  "workers_dev": false,
+  "preview_urls": false,
 
   "routes": [
+    { "pattern": "*.webhooks.email", "zone_name": "webhooks.email" },
     { "pattern": "webhooks.email", "custom_domain": true },
     { "pattern": "mcp.webhooks.email", "custom_domain": true },
     { "pattern": "api.webhooks.email", "custom_domain": true }
@@ -22,9 +25,28 @@
     {
       "binding": "DB",
       "database_name": "webhooks-email-db",
-      "database_id": "<add-db-id-here>"
+      "database_id": "03cddfda-aac2-4c7e-bfdf-d0b78a98ab30"
     }
   ],
+
+  "kv_namespaces": [
+    { "binding": "AUTH_CACHE", "id": "5b35c96a0bdd418685bfb6ce68884acd" }
+  ],
+
+  "queues": {
+    "producers": [{ "binding": "DELIVERY_QUEUE", "queue": "webhook-delivery" }],
+    "consumers": [
+      {
+        "queue": "webhook-delivery",
+        "max_batch_size": 25,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "retry_delay": 60,
+        "max_concurrency": 10,
+        "dead_letter_queue": "webhook-delivery-dlq"
+      }
+    ]
+  },
 
   "send_email": [
     { "name": "EMAIL" }
@@ -36,7 +58,7 @@
 
   "triggers": {
     "crons": [
-      "* * * * *",
+      "*/15 * * * *",
       "0 0 * * 1"
     ]
   },
@@ -66,6 +88,11 @@
     "RETENTION_DAYS_FREE": "7",
     "RETENTION_DAYS_PAID": "30",
     "REPLY_WINDOW_DAYS": "30",
-    "REPLY_PER_INBOX_PER_HOUR": "60"
+    "REPLY_PER_INBOX_PER_HOUR": "60",
+    "DOMAINS_MAX_PER_AGENT": "5",
+    "CUSTOM_DOMAIN_INBOX_MAX": "1000",
+    "INBOUND_PER_DOMAIN_PER_DAY": "5000",
+    "CF_ZONE_ID": "1d6f74b332c6088b05d308f5e2517c99",
+    "CF_ACCOUNT_ID": "8a460817bc554362e040644c8e003fb9"
   }
 }
