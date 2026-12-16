@@ -119,7 +119,7 @@ export async function sendEmailRoute(c: Ctx): Promise<Response> {
       message_id: messageId,
       status: 'queued',
       charge: { amount_usd: PRICING['email.send'], description: 'email.send' },
-      status_url: `${c.env.API_HOST}/email/status/${messageId}`,
+      status_url: `https://${c.env.API_HOST}/email/status/${messageId}`,
     },
     202
   );

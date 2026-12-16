@@ -25,7 +25,7 @@ const SPF = 'v=spf1 include:_spf.mx.cloudflare.net ~all';
 export class ProvisioningError extends Error {}
 
 export function provisioningConfigured(env: Env): boolean {
-  return Boolean(env.CF_API_TOKEN && env.CF_ZONE_ID);
+  return Boolean(env.CLOUDFLARE_API_TOKEN && env.CF_ZONE_ID);
 }
 
 /** True when hostname is a proper subdomain of the service's mail domain. */
@@ -44,7 +44,7 @@ async function cf<T>(env: Env, path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API}${path}`, {
     ...init,
     headers: {
-      authorization: `Bearer ${env.CF_API_TOKEN}`,
+      authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}`,
       'content-type': 'application/json',
       ...(init?.headers as Record<string, string> | undefined),
     },

@@ -26,7 +26,7 @@ import { readFileSync } from 'node:fs';
 const RETRIES = 4;
 
 const REQUIRED = [
-  ['STRIPE_SECRET', 'Stripe API key used by the weekly billing cron.'],
+  ['STRIPE_SECRET_KEY', 'Stripe API key used by the weekly billing cron.'],
   ['STRIPE_WEBHOOK_SECRET', 'Verifies POST /stripe/webhook signatures.'],
   ['STRIPE_METER_EMAIL_SEND', 'Billing meter id for email.send ($0.01).'],
   ['STRIPE_METER_WEBHOOK_SEND', 'Billing meter id for webhook.send ($0.001).'],

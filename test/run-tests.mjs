@@ -71,7 +71,7 @@ const DB = D1Shim.fromFile(':memory:');
 DB.exec(readFileSync(new URL('../src/db/schema.sql', import.meta.url), 'utf8'));
 
 const sentEmails = [];
-const STRIPE_SECRET = 'whsec_test_secret';
+const WEBHOOK_SIGNING_SECRET = 'whsec_test_secret';
 const STRIPE_CALLS = [];
 
 const EMAIL = {
@@ -110,8 +110,8 @@ const env = {
   SANDBOX_SIGNING_SECRET: 'test-sandbox-secret',
   REPLY_WINDOW_DAYS: '30',
   REPLY_PER_INBOX_PER_HOUR: '60',
-  STRIPE_WEBHOOK_SECRET: STRIPE_SECRET,
-  STRIPE_SECRET: 'sk_test_fixture',
+  STRIPE_WEBHOOK_SECRET: WEBHOOK_SIGNING_SECRET,
+  STRIPE_SECRET_KEY: 'sk_test_fixture',
   STRIPE_METER_EMAIL_SEND: 'mtr_test_email',
   STRIPE_METER_WEBHOOK_SEND: 'mtr_test_webhook',
   STRIPE_METER_EMAIL_INBOUND: 'mtr_test_inbound',
@@ -428,6 +428,7 @@ await test('returns 202 with a charge receipt', async () => {
   const r = await req('POST', '/webhooks/send', { headers: AUTH, body: validHook });
   assert(r.status === 202, `status ${r.status}: ${r.text}`);
   assert(r.json.event_id.startsWith('evt_'));
+  assert(r.json.status_url.startsWith('https://'), `status_url ${r.json.status_url}`);
   eq(r.json.status, 'queued');
   eq(r.json.charge.amount_usd, 0.001);
   queuedEventId = r.json.event_id;
@@ -592,7 +593,7 @@ function installCfMock() {
   cfState.records = [];
   cfState.rules = [];
   cfState.routingEnabled = [];
-  env.CF_API_TOKEN = 'cf-test-token';
+  env.CLOUDFLARE_API_TOKEN = 'cf-test-token';
   env.CF_ZONE_ID = 'zone-test';
   env.CF_ACCOUNT_ID = 'acct-test';
   fetchRoutes = [
@@ -712,12 +713,12 @@ await test("an inbox cannot be created on another agent's domain", async () => {
 });
 
 await test('provisioning without an API token says so', async () => {
-  const saved = { t: env.CF_API_TOKEN, z: env.CF_ZONE_ID };
-  delete env.CF_API_TOKEN;
+  const saved = { t: env.CLOUDFLARE_API_TOKEN, z: env.CF_ZONE_ID };
+  delete env.CLOUDFLARE_API_TOKEN;
   const r = await req('POST', '/api/domains', { headers: AUTH, body: { hostname: 'nocfg.webhooks.email' } });
   eq(r.status, 503);
   eq(r.json.error, 'provisioning_not_configured');
-  env.CF_API_TOKEN = saved.t;
+  env.CLOUDFLARE_API_TOKEN = saved.t;
   env.CF_ZONE_ID = saved.z;
 });
 
@@ -732,7 +733,7 @@ await test('deleting a domain disables its inboxes and removes their rules', asy
   assert(!cfState.rules.some((x) => (x.matchers ?? []).some((m) => m.value === inboxes[0].address)), 'rule not removed');
 });
 
-delete env.CF_API_TOKEN;
+delete env.CLOUDFLARE_API_TOKEN;
 delete env.CF_ZONE_ID;
 delete env.CF_ACCOUNT_ID;
 fetchRoutes = [];
@@ -880,6 +881,7 @@ await test('returns 202 and charges $0.01', async () => {
   });
   assert(r.status === 202, `status ${r.status}: ${r.text}`);
   assert(r.json.message_id.startsWith('msg_'));
+  assert(r.json.status_url.startsWith('https://'), `status_url ${r.json.status_url}`);
   eq(r.json.charge.amount_usd, 0.01);
   messageId = r.json.message_id;
 
@@ -1268,14 +1270,14 @@ await test('rejects a stale timestamp (replay window)', async () => {
   const stale = Math.floor(Date.now() / 1000) - 4000;
   const r = await req('POST', '/stripe/webhook', {
     body: payload,
-    headers: { 'stripe-signature': await stripeSig(payload, STRIPE_SECRET, stale) },
+    headers: { 'stripe-signature': await stripeSig(payload, WEBHOOK_SIGNING_SECRET, stale) },
   });
   assert(r.status === 400, `status ${r.status}`);
 });
 
 await test('rejects a tampered payload', async () => {
   const original = JSON.stringify({ id: 'evt_1', type: 'invoice.paid', data: { object: { id: 'in_1' } } });
-  const sig = await stripeSig(original, STRIPE_SECRET);
+  const sig = await stripeSig(original, WEBHOOK_SIGNING_SECRET);
   const tampered = JSON.stringify({ id: 'evt_1', type: 'invoice.paid', data: { object: { id: 'in_999' } } });
   const r = await req('POST', '/stripe/webhook', { body: tampered, headers: { 'stripe-signature': sig } });
   assert(r.status === 400, `status ${r.status}`);
@@ -1289,7 +1291,7 @@ await test('accepts a correctly signed invoice.paid', async () => {
   });
   const r = await req('POST', '/stripe/webhook', {
     body: payload,
-    headers: { 'stripe-signature': await stripeSig(payload, STRIPE_SECRET) },
+    headers: { 'stripe-signature': await stripeSig(payload, WEBHOOK_SIGNING_SECRET) },
   });
   assert(r.status === 200, `status ${r.status}: ${r.text}`);
   eq(r.json.received, true);
@@ -1303,7 +1305,7 @@ await test('accepts invoice.payment_failed without leaking detail', async () => 
   });
   const r = await req('POST', '/stripe/webhook', {
     body: payload,
-    headers: { 'stripe-signature': await stripeSig(payload, STRIPE_SECRET) },
+    headers: { 'stripe-signature': await stripeSig(payload, WEBHOOK_SIGNING_SECRET) },
   });
   assert(r.status === 200);
 });

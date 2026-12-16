@@ -43,7 +43,7 @@ export interface Env {
   RETENTION_DAYS_FREE: string;
   RETENTION_DAYS_PAID: string;
 
-  STRIPE_SECRET?: string;
+  STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_METER_EMAIL_SEND?: string;
   STRIPE_METER_WEBHOOK_SEND?: string;
@@ -52,7 +52,7 @@ export interface Env {
 
   // Cloudflare API access for domain provisioning (Spec 014). Optional: when
   // unset, managed subdomains cannot be created and the API says so.
-  CF_API_TOKEN?: string;
+  CLOUDFLARE_API_TOKEN?: string;
   CF_ZONE_ID?: string;
   CF_ACCOUNT_ID?: string;
 }

@@ -32,8 +32,8 @@ export class StripeError extends Error {
 }
 
 function authHeader(env: Env): string {
-  const key = env.STRIPE_SECRET;
-  if (!key) throw new StripeError('STRIPE_SECRET is not configured', 0, 'missing_secret');
+  const key = env.STRIPE_SECRET_KEY;
+  if (!key) throw new StripeError('STRIPE_SECRET_KEY is not configured', 0, 'missing_secret');
   return `Bearer ${key}`;
 }
 
@@ -91,7 +91,7 @@ export async function createCustomer(
 }
 
 export function isStripeConfigured(env: Env): boolean {
-  return Boolean(env.STRIPE_SECRET);
+  return Boolean(env.STRIPE_SECRET_KEY);
 }
 
 /**

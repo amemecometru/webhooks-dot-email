@@ -61,7 +61,7 @@ export async function weeklyBilling(env: Env, now = new Date()): Promise<Billing
   let totalUsd = 0;
 
   if (!isStripeConfigured(env)) {
-    errors.push('STRIPE_SECRET is not configured; no charges were billed');
+    errors.push('STRIPE_SECRET_KEY is not configured; no charges were billed');
   }
 
   for (const row of rows) {

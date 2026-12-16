@@ -1,4 +1,5 @@
 import { PUBLIC_PRICING } from '../config/pricing';
+import { DEFAULT_MAIL_DOMAIN } from '../config/domains';
 import { leaderboard, metricRows, statusCounts } from '../db/queries';
 import { generateApiKey, hashApiKey, keyLookupDigest } from '../lib/crypto';
 import { nowIso, utcDay, weekWindow } from '../db/queries';
@@ -57,7 +58,7 @@ export async function pricing(c: Ctx): Promise<Response> {
       cost_usd: perThousand(PUBLIC_PRICING[0].unit_cost_usd),
       note: 'Agents should size this against their own conversion rate.',
     },
-    docs: `https://${c.env.API_HOST}/docs`,
+    docs: `https://${DEFAULT_MAIL_DOMAIN}/docs`,
     sandbox: `https://${c.env.MCP_HOST}`,
   });
 }
@@ -199,7 +200,7 @@ export async function generateKey(c: Ctx): Promise<Response> {
       key_id: keyId,
       stripe_customer_id: stripeCustomerId,
       test_email_free: true,
-      docs: `https://${c.env.API_HOST}/docs`,
+      docs: `https://${DEFAULT_MAIL_DOMAIN}/docs`,
       sandbox: `https://${c.env.MCP_HOST}`,
     },
     201

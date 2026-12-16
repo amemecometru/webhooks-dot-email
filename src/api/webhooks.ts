@@ -70,7 +70,7 @@ export async function sendWebhook(c: Ctx): Promise<Response> {
       event_id: eventId,
       status: 'queued',
       charge: { amount_usd: PRICING['webhook.send'], description: 'webhook.send' },
-      status_url: `${c.env.API_HOST}/webhooks/${eventId}`,
+      status_url: `https://${c.env.API_HOST}/webhooks/${eventId}`,
     },
     202
   );
